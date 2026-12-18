@@ -1,18 +1,18 @@
 bl_info = {
     "name": "FPS Scene Preview",
     "author": "OpenAI",
-    "version": (1, 1, 0),
+    "version": (1, 2, 1),
     "blender": (4, 1, 0),
     "location": "View3D > Sidebar (N) > FPS Preview",
-    "description": "A first-person walk/fly preview inside the Blender viewport",
+    "description": "First-person and third-person scene preview",
     "category": "3D View",
 }
 
 import bpy
 import math
 import time
-from mathutils import Vector
-from bpy.props import BoolProperty, FloatProperty
+from mathutils import Vector, Euler
+from bpy.props import BoolProperty, FloatProperty, EnumProperty, PointerProperty
 
 ROOT_NAME = "FPS_Preview_Player"
 CAM_NAME = "FPS_Preview_Camera"
@@ -181,7 +181,22 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         self.previous_hide_viewport = self.body.hide_viewport
         self.start_position = self.root.location.copy()
         self.start_yaw = self.root.rotation_euler.z
-        self.start_pitch = self.camera.rotation_euler.x - math.pi / 2.0
+        self.start_pitch = 0.0
+        self.mode = None
+        self.depsgraph.update()
+        source = self.scene.fps_fixed_camera or (self.space.camera if self.space.use_local_camera else self.previous_camera) or self.camera
+        self.fixed_matrix = source.evaluated_get(self.depsgraph).matrix_world.copy()
+        self.fixed_data = source.data.copy()
+        self.fixed_view = bpy.data.objects.new("FPS_Preview_Fixed_Temporary", self.fixed_data)
+        self.scene.collection.objects.link(self.fixed_view)
+        self.fixed_view.matrix_world = self.fixed_matrix
+        self.previous_offset = tuple(self.view.view_camera_offset)
+        self.previous_local_camera = self.space.use_local_camera
+        self.original_camera_matrix = self.camera.matrix_basis.copy()
+        self.previous_body_display = self.body.display_type
+        self.previous_body_front = self.body.show_in_front
+        self.previous_space_camera = self.space.camera
+        self.original_camera_data = self.camera.data
 
         self.yaw = self.start_yaw
         self.pitch = self.start_pitch
@@ -199,16 +214,13 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         self._mouse_ready = False
 
         self.scene.camera = self.camera
-        self.body.hide_set(True)
-        # Global viewport exclusion guarantees the helper mesh cannot
-        # show up in physics ray casts (it is not the world collision mesh).
-        self.body.hide_viewport = True
+        self.body.hide_viewport = False
+        self.body.display_type = 'SOLID'
+        self.body.show_in_front = False
         self.view.view_perspective = 'CAMERA'
-        self.view.view_camera_zoom = 42.0
         self.space.overlay.show_overlays = False
         self.space.show_region_ui = False
-        self.camera.location.z = self.scene.fps_eye_height
-        self._update_camera_orientation()
+        self._set_mode(self.scene.fps_camera_mode)
         self._refresh_header()
         self._center_mouse()
         self.window.cursor_modal_set('NONE')
@@ -222,7 +234,7 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         mode = 'VOO / NOCLIP' if self.fly_mode else 'ANDAR'
         collision = 'ON' if self.scene.fps_collision else 'OFF'
         self.area.header_text_set(
-            f"FPS PREVIEW [{mode}]  |  WASD mover  |  Mouse olhar  |  "
+            f"PREVIEW [{self.mode} / {mode}] | WASD | Mouse | C camera | "
             f"Shift correr  |  Space pular  |  F voo  |  E/Q subir/descer no voo  |  "
             f"G colisao {collision}  |  R resetar  |  ESC sair"
         )
@@ -234,9 +246,41 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         self.cy = int(region.y + region.height * 0.5)
         self.window.cursor_warp(self.cx, self.cy)
 
+    def _set_mode(self, mode):
+        previous = self.mode
+        if mode == 'ORBIT' and previous is None:
+            self.pitch = -0.30
+        self.mode = mode
+        self.scene.fps_camera_mode = mode
+        self.body.hide_set(mode == 'FIRST')
+        active = self.fixed_view if mode == 'FIXED' else self.camera
+        self.scene.camera = active
+        self.space.camera = active
+        self.view.view_camera_zoom = self.previous_zoom if mode == 'FIXED' else 42.0
+        self.view.view_camera_offset = self.previous_offset if mode == 'FIXED' else (0.0, 0.0)
+        self._update_camera_orientation()
+        self._refresh_header()
+
     def _update_camera_orientation(self):
-        self.root.rotation_euler.z = self.yaw
-        self.camera.rotation_euler = (math.pi / 2.0 + self.pitch, 0.0, 0.0)
+        if self.mode == 'FIXED':
+            return
+        rotation = Euler((math.pi / 2.0 + self.pitch, 0.0, self.yaw), 'XYZ')
+        if self.mode == 'FIRST':
+            self.root.rotation_euler.z = self.yaw
+            self.camera.location = (0.0, 0.0, self.scene.fps_eye_height)
+            self.camera.rotation_euler = (math.pi / 2.0 + self.pitch, 0.0, 0.0)
+            return
+        target = self.root.location + Vector((0, 0, self.scene.fps_orbit_height))
+        back = rotation.to_matrix() @ Vector((0, 0, 1))
+        distance = self.scene.fps_orbit_distance
+        if self.scene.fps_collision:
+            hit = self._ray(target, back, distance)
+            if hit:
+                distance = max(0.08, (hit[0] - target).length - 0.15)
+        self.depsgraph.update()
+        matrix = rotation.to_matrix().to_4x4()
+        matrix.translation = target + back * distance
+        self.camera.matrix_world = matrix
 
     # --------------------------------------------------------------
     # Collision helpers. World units here are metres if the scene is
@@ -247,11 +291,21 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         """Ray cast against evaluated visible scene geometry in world coordinates."""
         if distance < 1.0e-5:
             return None
-        hit, point, normal, _face, obj, _matrix = self.scene.ray_cast(
-            self.depsgraph, origin, direction, distance=distance
-        )
-        if hit and obj is not self.body and obj is not self.root and obj is not self.camera:
-            return (point, normal, obj)
+        # Skip the visible preview capsule without masking geometry behind it.
+        remaining = distance
+        origin = origin.copy()
+        for _ in range(32):
+            hit, point, normal, _face, obj, _matrix = self.scene.ray_cast(
+                self.depsgraph, origin, direction, distance=remaining)
+            if not hit:
+                return None
+            if obj.original not in (self.body, self.root, self.camera):
+                return point, normal, obj
+            advance = (point - origin).length + 0.002
+            remaining -= advance
+            if remaining <= 0:
+                return None
+            origin += direction * advance
         return None
 
     def _probe_floor(self, pos, max_up, max_down):
@@ -415,12 +469,22 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         local = Vector((float(xi), float(yi), 0.0))
         if local.length_squared:
             local.normalize()
-        cs, sn = math.cos(self.yaw), math.sin(self.yaw)
+        move_yaw = self.yaw
+        if self.mode == 'FIXED':
+            forward = self.fixed_matrix.to_quaternion() @ Vector((0, 0, -1))
+            if forward.x * forward.x + forward.y * forward.y > 1e-8:
+                move_yaw = math.atan2(-forward.x, forward.y)
+            else:
+                up = self.fixed_matrix.to_quaternion() @ Vector((0, 1, 0))
+                move_yaw = math.atan2(-up.x, up.y)
+        cs, sn = math.cos(move_yaw), math.sin(move_yaw)
         delta = Vector((
             (local.x * cs - local.y * sn) * speed * dt,
             (local.x * sn + local.y * cs) * speed * dt,
             0.0,
         ))
+        if self.mode != 'FIRST' and delta.length_squared > 1e-12:
+            self.root.rotation_euler.z = math.atan2(-delta.x, delta.y)
         start = self.root.location.copy()
         if self.fly_mode:
             pos = start + delta
@@ -503,6 +567,7 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         step_dt = dt / num_steps
         for _ in range(num_steps):
             self._tick_physics(step_dt)
+        self._update_camera_orientation()
 
     def _stop(self, context):
         if self._timer is not None:
@@ -517,9 +582,19 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
         self.space.show_region_ui = self.previous_show_ui
         self.view.view_camera_zoom = self.previous_zoom
         self.view.view_perspective = self.previous_perspective
+        self.camera.data = self.original_camera_data
+        self.camera.matrix_basis = self.original_camera_matrix
+        self.scene.camera = self.previous_camera
+        self.space.use_local_camera = self.previous_local_camera
+        self.space.camera = self.previous_space_camera
+        self.view.view_camera_offset = self.previous_offset
+        bpy.data.objects.remove(self.fixed_view, do_unlink=True)
+        bpy.data.cameras.remove(self.fixed_data)
+        self.body.display_type = self.previous_body_display
+        self.body.show_in_front = self.previous_body_front
         self.body.hide_viewport = self.previous_hide_viewport
         self.body.hide_set(self.previous_hide_set)
-        # Leave the FPS camera selected as the scene camera for inspection.
+        # Restore the original camera selection and viewport framing.
         self.area.tag_redraw()
 
     def modal(self, context, event):
@@ -541,6 +616,8 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
             self._stop(context)
             return {'FINISHED'}
         if event.type == 'MOUSEMOVE':
+            if self.mode == 'FIXED':
+                return {'RUNNING_MODAL'}
             dx = event.mouse_x - self.cx
             dy = event.mouse_y - self.cy
             # Ignore synthetic warp events and large jumps from leaving the viewport.
@@ -566,6 +643,11 @@ class FPSPREVIEW_OT_play(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
 
             if event.value == 'PRESS':
+                if event.type == 'C' and not event.is_repeat:
+                    modes = ('FIRST', 'ORBIT', 'FIXED')
+                    self._set_mode(modes[(modes.index(self.mode) + 1) % 3])
+                    self._center_mouse()
+                    return {'RUNNING_MODAL'}
                 if event.type == 'F':
                     self.fly_mode = not self.fly_mode
                     self.vz = 0.0
@@ -618,6 +700,11 @@ class FPSPREVIEW_PT_panel(bpy.types.Panel):
             col.operator("fps_preview.play", text="Jogar / testar FPS", icon='PLAY')
             col.operator("fps_preview.move_to_cursor", text="Mover player para Cursor 3D", icon='PIVOT_CURSOR')
         col.separator()
+        col.prop(context.scene, 'fps_camera_mode', text='Camera')
+        col.prop(context.scene, 'fps_orbit_distance', text='Distancia orbital')
+        col.prop(context.scene, 'fps_orbit_height', text='Altura do alvo')
+        col.prop(context.scene, 'fps_fixed_camera', text='Camera fixa')
+        col.label(text='C: alternar camera durante o jogo')
         col.prop(context.scene, 'fps_move_speed', text='Velocidade')
         col.prop(context.scene, 'fps_sprint_multiplier', text='Multiplicador Shift')
         col.prop(context.scene, 'fps_mouse_sensitivity', text='Mouse')
@@ -659,6 +746,14 @@ def register():
     _unregister_previous_version()
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Scene.fps_camera_mode = EnumProperty(name='Camera mode', items=[
+        ('FIRST', 'First Person', 'First person'),
+        ('ORBIT', 'Third Person - Orbit', 'Orbit around player'),
+        ('FIXED', 'Third Person - Fixed', 'Stationary camera')], default='FIRST')
+    bpy.types.Scene.fps_orbit_distance = FloatProperty(name='Orbit distance', default=4.0, min=0.5, max=50.0)
+    bpy.types.Scene.fps_orbit_height = FloatProperty(name='Orbit target height', default=1.2, min=0.0, max=5.0)
+    bpy.types.Scene.fps_fixed_camera = PointerProperty(name='Fixed camera', type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'CAMERA' and obj.name != CAM_NAME)
     bpy.types.Scene.fps_move_speed = FloatProperty(
         name='Walk speed', default=3.4, min=0.1, max=25.0)
     bpy.types.Scene.fps_sprint_multiplier = FloatProperty(
@@ -680,6 +775,10 @@ def register():
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    del bpy.types.Scene.fps_camera_mode
+    del bpy.types.Scene.fps_orbit_distance
+    del bpy.types.Scene.fps_orbit_height
+    del bpy.types.Scene.fps_fixed_camera
     del bpy.types.Scene.fps_move_speed
     del bpy.types.Scene.fps_sprint_multiplier
     del bpy.types.Scene.fps_mouse_sensitivity
